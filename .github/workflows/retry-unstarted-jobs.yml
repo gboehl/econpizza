@@ -1,0 +1,36 @@
+# GitHub sometimes has no free macOS runner. A job that waits too long for one is
+# cancelled without running a single step, and the whole run is marked as failed.
+# This workflow re-runs such jobs, at most three times per run. It leaves the run
+# alone if any job failed after it had started, so real failures stay visible.
+
+name: Retry jobs that never started
+
+on:
+  workflow_run:
+    workflows: ['CI Workflow']
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # a run that somebody cancelled has the conclusion 'cancelled', not 'failure'
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-latest
+    steps:
+    - name: Re-run jobs that never got a runner
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+      run: |
+        jobs=$(gh api "$RUN/jobs?per_page=100")
+        unsuccessful='.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")'
+        never_started='.conclusion == "cancelled" and (.runner_id // 0) == 0 and (.steps | length) == 0'
+        jq -r "$unsuccessful | \"\(.name): \(.conclusion), \(.steps | length) steps run\"" <<< "$jobs"
+        if jq -e "[$unsuccessful | $never_started] | length > 0 and all" <<< "$jobs" > /dev/null; then
+          echo "No unsuccessful job ever started, re-running them."
+          gh api -X POST "$RUN/rerun-failed-jobs"
+        else
+          echo "At least one job failed after it started, not re-running."
+        fi
